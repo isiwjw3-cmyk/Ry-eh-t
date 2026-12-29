@@ -1,0 +1,946 @@
+-- Randy Hub v8 (Blox Fruits / Delta Mobile Standalone UI)
+-- คีย์ที่ถูกต้อง: AUDJ639
+-- อัปเดต v4:
+-- 1) ปรับความเร็วบินของ ฟาร์มเลเวลอัตโนมัติ และ ออโต้ตีคาตาคุริ ให้ช้าลงแบบพอดีๆ (TweenSpeed = 165 + กันพุ่งข้าม/กันตัวลอยค้าง)
+-- 2) แก้ ฟาร์มหีบอัตโนมัติ ให้บินไปเก็บหีบจริง: รองรับทั้ง Chests โฟลเดอร์/โมเดล/BasePart, ปิด Tween เก่าไม่ให้ชนกัน, ค้างบนหีบเล็กน้อย และใช้ Touch/FireTouchInterest สำรอง
+-- 3) คงระบบหน้าใส่คีย์ AUDJ639, เปิด/ปิด GUI แยกปุ่มลาก, ขยายระยะ 35 และตีรัวแบบร่องหนไม่บล็อกการเดิน
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local LocalPlayer = Players.LocalPlayer
+local CORRECT_KEY = "AUDJ639"
+local CONFIG_FOLDER = "RandyHub"
+local CONFIG_FILE = CONFIG_FOLDER .. "/settings_v8.json"
+local HITBOX_RANGE = 35
+local BALANCED_FLY_SPEED = 52 -- บินทะลุกำแพงช่วง 50-55
+
+local Settings = {
+    Weapon = "Melee" -- ล็อกเป็น Melee เท่านั้น
+    AutoFarmLevel = false,
+    AutoNearestIsland = false,
+    AutoKatakuri = false,
+    AutoChest = false,
+    FastAttack = true,
+    StealthAttack = true,
+    GuiOpen = true,
+}
+
+local Unlocked = false
+local ActiveMoveTween = nil
+local ActiveTweenTargetPos = nil
+
+local function SaveSettings()
+    pcall(function()
+        if makefolder and not isfolder(CONFIG_FOLDER) then
+            makefolder(CONFIG_FOLDER)
+        end
+        if writefile then
+            writefile(CONFIG_FILE, HttpService:JSONEncode({
+                Weapon = Settings.Weapon,
+                FastAttack = Settings.FastAttack,
+                StealthAttack = Settings.StealthAttack,
+            }))
+        end
+    end)
+end
+
+local function LoadSettings()
+    pcall(function()
+        if isfile and isfile(CONFIG_FILE) and readfile then
+            local decoded = HttpService:JSONDecode(readfile(CONFIG_FILE))
+            if type(decoded) == "table" then
+                Settings.Weapon = "Melee"
+                if type(decoded.FastAttack) == "boolean" then
+                    Settings.FastAttack = decoded.FastAttack
+                end
+                if type(decoded.StealthAttack) == "boolean" then
+                    Settings.StealthAttack = decoded.StealthAttack
+                end
+            end
+        end
+    end)
+end
+
+LoadSettings()
+
+local function GetParentGui()
+    local ok, res = pcall(function()
+        if gethui then return gethui() end
+        return game:GetService("CoreGui")
+    end)
+    if ok and res then return res end
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+-- ล้าง GUI เก่าถ้ามีการรันซ้ำ
+pcall(function()
+    local parent = GetParentGui()
+    for _, name in ipairs({ "RandyHubGui", "RandyHubGui_v2", "RandyHubGui_v3", "RandyHubGui_v8" }) do
+        local old = parent:FindFirstChild(name)
+        if old then old:Destroy() end
+    end
+end)
+
+local function MakeDraggable(frame, handle)
+    handle = handle or frame
+    local dragging = false
+    local moved = false
+    local dragInput, startInputPos, startFramePos
+
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            moved = false
+            startInputPos = input.Position
+            startFramePos = frame.Position
+            dragInput = input
+        end
+    end)
+
+    handle.InputChanged:Connect(function(input)
+        if input == dragInput and dragging then
+            local delta = input.Position - startInputPos
+            if delta.Magnitude > 8 then
+                moved = true
+            end
+            if moved then
+                frame.Position = UDim2.new(
+                    startFramePos.X.Scale,
+                    startFramePos.X.Offset + delta.X,
+                    startFramePos.Y.Scale,
+                    startFramePos.Y.Offset + delta.Y
+                )
+            end
+        end
+    end)
+
+    handle.InputEnded:Connect(function(input)
+        if input == dragInput then
+            dragging = false
+            dragInput = nil
+        end
+    end)
+end
+
+local function Notify(title, text)
+    pcall(function()
+        game:GetService("StarterGui"):SetCore("SendNotification", {
+            Title = title,
+            Text = text,
+            Duration = 3
+        })
+    end)
+end
+
+-- ==================== ระบบอาวุธและโจมตีแบบร่องหนระยะ 35 ====================
+local function GetHRP()
+    local char = LocalPlayer.Character
+    return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function IsTargetWeapon(tool)
+    if not tool or not tool:IsA("Tool") then return false end
+    local tip = tostring(tool.ToolTip or ""):lower()
+    local name = tostring(tool.Name or ""):lower()
+    return tip:find("melee") or name:find("combat") or name:find("kung") or name:find("karate")
+        or name:find("claw") or name:find("sanguine") or name:find("godhuman") or name:find("dragon")
+        or name:find("electric") or name:find("step") or name:find("boxing")
+end
+
+local function EquipSelectedWeapon()
+    local char = LocalPlayer.Character
+    local backpack = LocalPlayer:FindFirstChild("Backpack")
+    if not char or not backpack then return end
+
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return end
+
+    local equipped = char:FindFirstChildOfClass("Tool")
+    if IsTargetWeapon(equipped) then return end
+
+    for _, tool in ipairs(backpack:GetChildren()) do
+        if IsTargetWeapon(tool) then
+            pcall(function()
+                hum:EquipTool(tool)
+            end)
+            break
+        end
+    end
+end
+
+local function ApplyStealthVisuals(char, tool)
+    pcall(function()
+        if tool then
+            for _, obj in ipairs(tool:GetDescendants()) do
+                if obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Beam") then
+                    obj.Enabled = false
+                end
+            end
+        end
+        if char then
+            for _, obj in ipairs(char:GetDescendants()) do
+                if obj:IsA("ParticleEmitter") or obj:IsA("Trail") then
+                    obj.Enabled = false
+                end
+            end
+        end
+    end)
+end
+
+local function ExpandHitboxes35()
+    local hrp = GetHRP()
+    if not hrp then return nil end
+
+    local char = LocalPlayer.Character
+    local tool = char and char:FindFirstChildOfClass("Tool")
+    if not IsTargetWeapon(tool) then return nil end
+
+    local enemiesFolder = Workspace:FindFirstChild("Enemies")
+    if not enemiesFolder then return nil end
+
+    local targets = {}
+    for _, mob in ipairs(enemiesFolder:GetChildren()) do
+        local hum = mob:FindFirstChildOfClass("Humanoid")
+        local root = mob:FindFirstChild("HumanoidRootPart")
+        if hum and hum.Health > 0 and root then
+            local dist = (root.Position - hrp.Position).Magnitude
+            if dist <= HITBOX_RANGE then
+                table.insert(targets, { mob = mob, root = root, hum = hum })
+                pcall(function()
+                    root.Size = Vector3.new(HITBOX_RANGE, HITBOX_RANGE, HITBOX_RANGE)
+                    root.Transparency = 1
+                    root.CanCollide = false
+                    root.Massless = true
+                end)
+            end
+        end
+    end
+    return targets
+end
+
+local function StealthFastAttack(targets)
+    if not targets or #targets == 0 then return end
+
+    local char = LocalPlayer.Character
+    local tool = char and char:FindFirstChildOfClass("Tool")
+    if not IsTargetWeapon(tool) then return end
+
+    ApplyStealthVisuals(char, tool)
+
+    pcall(function()
+        if tool and tool.Activate then
+            tool:Activate()
+        end
+    end)
+
+    pcall(function()
+        local net = ReplicatedStorage:FindFirstChild("Modules") and ReplicatedStorage.Modules:FindFirstChild("Net")
+        if net then
+            local regAttack = net:FindFirstChild("RE/RegisterAttack")
+            local regHit = net:FindFirstChild("RE/RegisterHit")
+            if regAttack then
+                regAttack:FireServer(0)
+            end
+            if regHit then
+                local primary = targets[1]
+                local head = primary.mob:FindFirstChild("Head") or primary.root
+                local extra = {}
+                for i = 2, math.min(#targets, 6) do
+                    local tRoot = targets[i].mob:FindFirstChild("Head") or targets[i].root
+                    if tRoot then
+                        table.insert(extra, { targets[i].mob, tRoot })
+                    end
+                end
+                regHit:FireServer(head, extra)
+            end
+        end
+    end)
+end
+
+-- ==================== ระบบล็อกกล้องไม่ให้หลุด ====================
+local function KeepCameraLocked()
+    pcall(function()
+        local cam = Workspace.CurrentCamera
+        local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if cam and hum and hum.Health > 0 then
+            cam.CameraType = Enum.CameraType.Custom
+            if cam.CameraSubject ~= hum then
+                cam.CameraSubject = hum
+            end
+        end
+    end)
+end
+
+RunService.RenderStepped:Connect(function()
+    if Unlocked and (Settings.AutoFarmLevel or Settings.AutoNearestIsland or Settings.AutoKatakuri or Settings.AutoChest) then
+        KeepCameraLocked()
+    end
+end)
+
+-- ==================== บินทะลุกำแพง (Noclip) + ลอยค้างเหนือหัวมอน ====================
+local HoverAnchor = nil
+local NoclipConn = nil
+local SavedCollide = setmetatable({}, { __mode = "k" })
+
+local function SetNoclip(enable)
+    if enable then
+        if NoclipConn then return end
+        NoclipConn = RunService.Stepped:Connect(function()
+            local char = LocalPlayer.Character
+            if not char then return end
+            for _, part in ipairs(char:GetDescendants()) do
+                if part:IsA("BasePart") then
+                    if SavedCollide[part] == nil then
+                        SavedCollide[part] = part.CanCollide
+                    end
+                    if part.CanCollide then
+                        part.CanCollide = false
+                    end
+                end
+            end
+        end)
+    else
+        if NoclipConn then
+            NoclipConn:Disconnect()
+            NoclipConn = nil
+        end
+        local char = LocalPlayer.Character
+        if char then
+            for _, part in ipairs(char:GetDescendants()) do
+                if part:IsA("BasePart") and SavedCollide[part] ~= nil then
+                    part.CanCollide = SavedCollide[part]
+                end
+            end
+        end
+    end
+end
+
+local function SetHoverAnchor(enable, hrp)
+    if not enable then
+        SetNoclip(false)
+        if HoverAnchor then
+            pcall(function() HoverAnchor:Destroy() end)
+            HoverAnchor = nil
+        end
+        return
+    end
+    SetNoclip(true)
+    if not hrp then return end
+    pcall(function()
+        if not HoverAnchor or HoverAnchor.Parent ~= hrp then
+            if HoverAnchor then HoverAnchor:Destroy() end
+            local bv = Instance.new("BodyVelocity")
+            bv.Name = "RandyHoverVelocity"
+            bv.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+            bv.Velocity = Vector3.zero
+            bv.Parent = hrp
+            HoverAnchor = bv
+        else
+            HoverAnchor.Velocity = Vector3.zero
+        end
+    end)
+end
+
+-- ==================== ฟังก์ชันบินแบบค่อยๆ เร่งจากช้าไปเร็วเต็มๆ ====================
+local function StopMoveTween()
+    ActiveTweenTargetPos = nil
+    SetHoverAnchor(false)
+end
+
+local function FlyBalancedTo(targetCFrame, _speedOverride, waitUntilDone)
+    local hrp = GetHRP()
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hrp or not hum or hum.Health <= 0 then return false end
+
+    KeepCameraLocked()
+
+    local goalPos = targetCFrame.Position
+    local dist = (hrp.Position - goalPos).Magnitude
+    if dist < 4.5 then
+        SetHoverAnchor(true, hrp)
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.CFrame = CFrame.new(goalPos, goalPos + hrp.CFrame.LookVector)
+        return true
+    end
+
+    SetHoverAnchor(false)
+    SetNoclip(true)
+    ActiveTweenTargetPos = goalPos
+
+    local minSpeed = 50
+    local maxSpeed = 55
+    local startClock = os.clock()
+    local lastClock = startClock
+
+    while true do
+        hrp = GetHRP()
+        hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+        if not hrp or not hum or hum.Health <= 0 then
+            SetHoverAnchor(false)
+            return false
+        end
+        if hum.MoveDirection.Magnitude > 0.15 then
+            SetHoverAnchor(false)
+            return false
+        end
+
+        KeepCameraLocked()
+        SetNoclip(true)
+        local now = os.clock()
+        local dt = math.clamp(now - lastClock, 0.01, 0.1)
+        lastClock = now
+
+        local elapsed = now - startClock
+        local ramp = math.clamp(elapsed / 1.2, 0, 1) -- ค่อยๆ เร่งจาก 50 ไป 55
+        local curSpeed = minSpeed + (maxSpeed - minSpeed) * ramp
+
+        local toGoal = goalPos - hrp.Position
+        local remaining = toGoal.Magnitude
+        if remaining <= 4.5 then
+            SetHoverAnchor(true, hrp)
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.CFrame = CFrame.new(goalPos, goalPos + hrp.CFrame.LookVector)
+            return true
+        end
+
+        local step = math.min(remaining, curSpeed * dt)
+        local nextPos = hrp.Position + toGoal.Unit * step
+        pcall(function()
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+            hrp.CFrame = CFrame.new(nextPos, goalPos)
+        end)
+
+        if not waitUntilDone and remaining < 18 then
+            return true
+        end
+        task.wait()
+    end
+end
+
+-- ดูดมอนรอบตัวมาไม่เกินจำนวนที่เควสกำหนด (นับตัวที่รวมอยู่แล้วด้วย)
+local function PullMobsAround(centerPos, maxCount)
+    local enemiesFolder = Workspace:FindFirstChild("Enemies")
+    if not enemiesFolder then return end
+    local limit = math.max(1, tonumber(maxCount) or 1)
+    local pullPos = centerPos + Vector3.new(0, 0, -4)
+    local kept = 0
+
+    for _, mob in ipairs(enemiesFolder:GetChildren()) do
+        local hum = mob:FindFirstChildOfClass("Humanoid")
+        local root = mob:FindFirstChild("HumanoidRootPart")
+        if hum and hum.Health > 0 and root then
+            local distToCenter = (root.Position - centerPos).Magnitude
+            local distToPull = (root.Position - pullPos).Magnitude
+            if distToPull <= 7 then
+                if kept < limit then
+                    kept += 1
+                    pcall(function()
+                        root.CanCollide = false
+                        root.AssemblyLinearVelocity = Vector3.zero
+                    end)
+                end
+            elseif distToCenter <= 150 and kept < limit then
+                kept += 1
+                pcall(function()
+                    root.CFrame = CFrame.new(pullPos)
+                    root.CanCollide = false
+                    root.AssemblyLinearVelocity = Vector3.zero
+                end)
+            end
+        end
+    end
+end
+
+local function GetQuestInfoByLevel()
+    local level = 1
+    pcall(function()
+        local data = LocalPlayer:FindFirstChild("Data")
+        if data and data:FindFirstChild("Level") then
+            level = data.Level.Value
+        end
+    end)
+    local quests = {
+        { MinLv = 1, QuestNPC = Vector3.new(1059, 16, 1550), MobName = "Bandit", QuestName = "BanditQuest1", QuestId = 1, Count = 5 },
+        { MinLv = 10, QuestNPC = Vector3.new(-1580, 7, -2985), MobName = "Monkey", QuestName = "JungleQuest", QuestId = 1, Count = 5 },
+        { MinLv = 15, QuestNPC = Vector3.new(-1580, 7, -2985), MobName = "Gorilla", QuestName = "JungleQuest", QuestId = 2, Count = 6 },
+        { MinLv = 30, QuestNPC = Vector3.new(-1145, 4, 3827), MobName = "Pirate", QuestName = "BuggyQuest1", QuestId = 1, Count = 7 },
+    }
+    local chosen = quests[1]
+    for _, q in ipairs(quests) do
+        if level >= q.MinLv then chosen = q end
+    end
+    return chosen
+end
+
+local function HasActiveQuest()
+    local gui = LocalPlayer:FindFirstChild("PlayerGui")
+    local main = gui and gui:FindFirstChild("Main")
+    local questFrame = main and main:FindFirstChild("Quest")
+    return questFrame and questFrame.Visible == true
+end
+
+local function TakeQuest(questInfo)
+    pcall(function()
+        local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+        local commF = remotes and remotes:FindFirstChild("CommF_")
+        if commF then
+            commF:InvokeServer("StartQuest", questInfo.QuestName, questInfo.QuestId)
+        end
+    end)
+end
+
+local function FindNearestEnemy(nameFilter)
+    local hrp = GetHRP()
+    local enemiesFolder = Workspace:FindFirstChild("Enemies")
+    if not hrp or not enemiesFolder then return nil end
+    local nearest, bestDist = nil, math.huge
+    for _, mob in ipairs(enemiesFolder:GetChildren()) do
+        if not nameFilter or mob.Name:lower():find(nameFilter:lower()) then
+            local hum = mob:FindFirstChildOfClass("Humanoid")
+            local root = mob:FindFirstChild("HumanoidRootPart")
+            if hum and hum.Health > 0 and root then
+                local d = (root.Position - hrp.Position).Magnitude
+                if d < bestDist then
+                    bestDist = d
+                    nearest = mob
+                end
+            end
+        end
+    end
+    return nearest
+end
+
+local function FindKatakuriPortal()
+    local map = Workspace:FindFirstChild("Map")
+    local cake = map and map:FindFirstChild("CakeLoaf")
+    if cake then
+        for _, obj in ipairs(cake:GetDescendants()) do
+            if obj:IsA("BasePart") and (obj.Name:lower():find("portal") or obj.Name:lower():find("dimension")) then
+                return obj
+            end
+        end
+    end
+    return nil
+end
+
+local function GetPartCFrame(obj)
+    if obj:IsA("BasePart") then
+        return obj.CFrame, obj
+    elseif obj:IsA("Model") then
+        local primary = obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart")
+        if primary then
+            return primary.CFrame, primary
+        end
+    end
+    return nil, nil
+end
+
+local function IsChestCollectible(obj)
+    local name = obj.Name:lower()
+    if not name:find("chest") then return false end
+    local cf, part = GetPartCFrame(obj)
+    if not cf or not part then return false end
+    if part.Transparency >= 0.95 then return false end
+    -- ข้ามหีบที่ถูกปิด/เก็บไปแล้วถ้ามี Attribute หรือ Prompt ปิด
+    if obj:GetAttribute("Opened") == true then return false end
+    return true
+end
+
+local function FindNearestChest()
+    local hrp = GetHRP()
+    if not hrp then return nil, nil end
+
+    local containers = {}
+    local chestsFolder = Workspace:FindFirstChild("Chests")
+    if chestsFolder then
+        table.insert(containers, chestsFolder)
+    end
+    local mapFolder = Workspace:FindFirstChild("Map")
+    if mapFolder then
+        table.insert(containers, mapFolder)
+    end
+
+    local nearestObj, nearestPart, bestDist = nil, nil, math.huge
+
+    local function ScanContainer(container)
+        for _, obj in ipairs(container:GetDescendants()) do
+            if (obj:IsA("BasePart") or obj:IsA("Model")) and IsChestCollectible(obj) then
+                local cf, part = GetPartCFrame(obj)
+                if cf and part then
+                    local d = (cf.Position - hrp.Position).Magnitude
+                    if d < bestDist then
+                        bestDist = d
+                        nearestObj = obj
+                        nearestPart = part
+                    end
+                end
+            end
+        end
+    end
+
+    if #containers > 0 then
+        for _, c in ipairs(containers) do
+            ScanContainer(c)
+        end
+    end
+
+    -- สำรองสแกน Workspace ชั้นบนถ้ายังไม่เจอ
+    if not nearestPart then
+        for _, obj in ipairs(Workspace:GetChildren()) do
+            if (obj:IsA("BasePart") or obj:IsA("Model")) and IsChestCollectible(obj) then
+                local cf, part = GetPartCFrame(obj)
+                if cf and part then
+                    local d = (cf.Position - hrp.Position).Magnitude
+                    if d < bestDist then
+                        bestDist = d
+                        nearestObj = obj
+                        nearestPart = part
+                    end
+                end
+            end
+        end
+    end
+
+    return nearestObj, nearestPart
+end
+
+local function TriggerChestTouch(hrp, chestObj, chestPart)
+    pcall(function()
+        if firetouchinterest and chestPart then
+            firetouchinterest(hrp, chestPart, 0)
+            task.wait(0.05)
+            firetouchinterest(hrp, chestPart, 1)
+        end
+    end)
+    pcall(function()
+        local prompt = (chestObj and chestObj:FindFirstChildWhichIsA("ProximityPrompt", true))
+            or (chestPart and chestPart:FindFirstChildWhichIsA("ProximityPrompt", true))
+        if prompt and fireproximityprompt then
+            fireproximityprompt(prompt)
+        end
+    end)
+end
+
+-- ลูปตีรัวแบบร่องหน (ไม่บล็อกการเดิน)
+local lastAttackTick = 0
+RunService.Heartbeat:Connect(function()
+    if not Unlocked then return end
+    local now = os.clock()
+    if now - lastAttackTick < 0.035 then return end
+    lastAttackTick = now
+
+    local targets = ExpandHitboxes35()
+    if targets and #targets > 0 then
+        StealthFastAttack(targets)
+    end
+end)
+
+-- ลูปฟาร์มหลัก
+task.spawn(function()
+    while true do
+        task.wait(0.35)
+        if Unlocked then
+            local char = LocalPlayer.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            local hrp = GetHRP()
+            local isManualMoving = hum and hum.MoveDirection.Magnitude > 0.15
+
+            if Settings.AutoFarmLevel then
+                EquipSelectedWeapon()
+                local q = GetQuestInfoByLevel()
+                if not HasActiveQuest() and not isManualMoving then
+                    FlyBalancedTo(CFrame.new(q.QuestNPC + Vector3.new(0, 4, 0)), 44, true)
+                    TakeQuest(q)
+                end
+                local mob = FindNearestEnemy(q.MobName)
+                if mob and mob:FindFirstChild("HumanoidRootPart") then
+                    local root = mob.HumanoidRootPart
+                    if not isManualMoving then
+                        local hoverGoal = CFrame.new(root.Position + Vector3.new(0, 12, 0), root.Position)
+                        FlyBalancedTo(hoverGoal, nil, false)
+                        if hrp and (hrp.Position - hoverGoal.Position).Magnitude <= 14 then
+                            SetHoverAnchor(true, hrp)
+                            hrp.CFrame = hoverGoal
+                        end
+                    end
+                    PullMobsAround(root.Position, q.Count)
+                end
+            elseif Settings.AutoNearestIsland then
+                EquipSelectedWeapon()
+                local mob = FindNearestEnemy(nil)
+                if mob and mob:FindFirstChild("HumanoidRootPart") then
+                    local root = mob.HumanoidRootPart
+                    if not isManualMoving then
+                        FlyBalancedTo(CFrame.new(root.Position + Vector3.new(0, 12, 0), root.Position), 40, false)
+                    end
+                    PullMobsAround(root.Position, 6)
+                end
+            elseif Settings.AutoKatakuri then
+                EquipSelectedWeapon()
+                local portal = FindKatakuriPortal()
+                if portal and not isManualMoving then
+                    FlyBalancedTo(portal.CFrame + Vector3.new(0, 3, 0), 38, true)
+                end
+                local boss = FindNearestEnemy("Cake Prince") or FindNearestEnemy("Dough King") or FindNearestEnemy("Katakuri") or FindNearestEnemy(nil)
+                if boss and boss:FindFirstChild("HumanoidRootPart") then
+                    local root = boss.HumanoidRootPart
+                    if not isManualMoving then
+                        FlyBalancedTo(CFrame.new(root.Position + Vector3.new(0, 10, 0), root.Position), 36, false)
+                    end
+                end
+            elseif Settings.AutoChest then
+                local chestObj, chestPart = FindNearestChest()
+                if chestPart and hrp and not isManualMoving then
+                    local goal = CFrame.new(chestPart.Position + Vector3.new(0, 2.5, 0))
+                    FlyBalancedTo(goal, 48, true)
+                    TriggerChestTouch(hrp, chestObj, chestPart)
+                    task.wait(0.25)
+                else
+                    StopMoveTween()
+                end
+            else
+                StopMoveTween()
+            end
+        end
+    end
+end)
+
+-- ==================== GUI (Randy v4) ====================
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "RandyHubGui_v8"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.DisplayOrder = 9999
+ScreenGui.Parent = GetParentGui()
+
+local ToggleHolder = Instance.new("Frame")
+ToggleHolder.Size = UDim2.new(0, 146, 0, 40)
+ToggleHolder.Position = UDim2.new(0.03, 0, 0.45, 0)
+ToggleHolder.BackgroundColor3 = Color3.fromRGB(24, 24, 36)
+ToggleHolder.Active = true
+ToggleHolder.Parent = ScreenGui
+Instance.new("UICorner", ToggleHolder).CornerRadius = UDim.new(0, 10)
+
+local DragHandle = Instance.new("TextLabel")
+DragHandle.Size = UDim2.new(0, 32, 1, 0)
+DragHandle.BackgroundColor3 = Color3.fromRGB(42, 42, 62)
+DragHandle.Text = "⋮⋮"
+DragHandle.TextColor3 = Color3.fromRGB(200, 200, 225)
+DragHandle.Font = Enum.Font.GothamBold
+DragHandle.TextSize = 14
+DragHandle.Active = true
+DragHandle.Parent = ToggleHolder
+Instance.new("UICorner", DragHandle).CornerRadius = UDim.new(0, 10)
+MakeDraggable(ToggleHolder, DragHandle)
+
+local ToggleBtn = Instance.new("TextButton")
+ToggleBtn.Size = UDim2.new(1, -34, 1, 0)
+ToggleBtn.Position = UDim2.new(0, 34, 0, 0)
+ToggleBtn.BackgroundTransparency = 1
+ToggleBtn.Text = "Randy เปิด/ปิด"
+ToggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+ToggleBtn.Font = Enum.Font.GothamBold
+ToggleBtn.TextSize = 12
+ToggleBtn.Parent = ToggleHolder
+
+local KeyFrame = Instance.new("Frame")
+KeyFrame.Size = UDim2.new(0, 330, 0, 195)
+KeyFrame.Position = UDim2.new(0.5, -165, 0.5, -97)
+KeyFrame.BackgroundColor3 = Color3.fromRGB(18, 18, 28)
+KeyFrame.Visible = true
+KeyFrame.Active = true
+KeyFrame.Parent = ScreenGui
+Instance.new("UICorner", KeyFrame).CornerRadius = UDim.new(0, 12)
+MakeDraggable(KeyFrame)
+
+local KeyTitle = Instance.new("TextLabel")
+KeyTitle.Size = UDim2.new(1, -50, 0, 38)
+KeyTitle.Position = UDim2.new(0, 14, 0, 6)
+KeyTitle.BackgroundTransparency = 1
+KeyTitle.Text = "Randy Hub v8 - ใส่คีย์ (AUDJ639)"
+KeyTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+KeyTitle.Font = Enum.Font.GothamBold
+KeyTitle.TextSize = 15
+KeyTitle.TextXAlignment = Enum.TextXAlignment.Left
+KeyTitle.Parent = KeyFrame
+
+local KeyClose = Instance.new("TextButton")
+KeyClose.Size = UDim2.new(0, 32, 0, 32)
+KeyClose.Position = UDim2.new(1, -40, 0, 8)
+KeyClose.BackgroundColor3 = Color3.fromRGB(185, 48, 65)
+KeyClose.Text = "X"
+KeyClose.TextColor3 = Color3.fromRGB(255, 255, 255)
+KeyClose.Font = Enum.Font.GothamBold
+KeyClose.Parent = KeyFrame
+Instance.new("UICorner", KeyClose).CornerRadius = UDim.new(0, 8)
+
+local KeyBox = Instance.new("TextBox")
+KeyBox.Size = UDim2.new(1, -28, 0, 42)
+KeyBox.Position = UDim2.new(0, 14, 0, 54)
+KeyBox.BackgroundColor3 = Color3.fromRGB(34, 34, 52)
+KeyBox.ClearTextOnFocus = false
+KeyBox.Text = ""
+KeyBox.PlaceholderText = "พิมพ์คีย์ AUDJ639 ที่นี่"
+KeyBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+KeyBox.Font = Enum.Font.Gotham
+KeyBox.TextSize = 14
+KeyBox.Parent = KeyFrame
+Instance.new("UICorner", KeyBox).CornerRadius = UDim.new(0, 8)
+
+local SubmitBtn = Instance.new("TextButton")
+SubmitBtn.Size = UDim2.new(1, -28, 0, 40)
+SubmitBtn.Position = UDim2.new(0, 14, 0, 106)
+SubmitBtn.BackgroundColor3 = Color3.fromRGB(88, 120, 255)
+SubmitBtn.Text = "ยืนยันคีย์"
+SubmitBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+SubmitBtn.Font = Enum.Font.GothamBold
+SubmitBtn.TextSize = 14
+SubmitBtn.Parent = KeyFrame
+Instance.new("UICorner", SubmitBtn).CornerRadius = UDim.new(0, 8)
+
+local KeyStatus = Instance.new("TextLabel")
+KeyStatus.Size = UDim2.new(1, -28, 0, 28)
+KeyStatus.Position = UDim2.new(0, 14, 0, 154)
+KeyStatus.BackgroundTransparency = 1
+KeyStatus.Text = "กรอก AUDJ639 เพื่อเปิดเมนูฟาร์ม"
+KeyStatus.TextColor3 = Color3.fromRGB(190, 195, 220)
+KeyStatus.Font = Enum.Font.Gotham
+KeyStatus.TextSize = 12
+KeyStatus.Parent = KeyFrame
+
+local MainFrame = Instance.new("Frame")
+MainFrame.Size = UDim2.new(0, 365, 0, 370)
+MainFrame.Position = UDim2.new(0.5, -182, 0.5, -185)
+MainFrame.BackgroundColor3 = Color3.fromRGB(18, 18, 28)
+MainFrame.Visible = false
+MainFrame.Active = true
+MainFrame.Parent = ScreenGui
+Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 12)
+MakeDraggable(MainFrame)
+
+local MainTitle = Instance.new("TextLabel")
+MainTitle.Size = UDim2.new(1, -80, 0, 38)
+MainTitle.Position = UDim2.new(0, 14, 0, 6)
+MainTitle.BackgroundTransparency = 1
+MainTitle.Text = "Randy Hub v8 | หมวดหมู่: ฟาร์ม"
+MainTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+MainTitle.Font = Enum.Font.GothamBold
+MainTitle.TextSize = 15
+MainTitle.TextXAlignment = Enum.TextXAlignment.Left
+MainTitle.Parent = MainFrame
+
+local MainClose = Instance.new("TextButton")
+MainClose.Size = UDim2.new(0, 32, 0, 32)
+MainClose.Position = UDim2.new(1, -40, 0, 8)
+MainClose.BackgroundColor3 = Color3.fromRGB(185, 48, 65)
+MainClose.Text = "X"
+MainClose.TextColor3 = Color3.fromRGB(255, 255, 255)
+MainClose.Font = Enum.Font.GothamBold
+MainClose.Parent = MainFrame
+Instance.new("UICorner", MainClose).CornerRadius = UDim.new(0, 8)
+
+local WeaponBtn = Instance.new("TextButton")
+WeaponBtn.Size = UDim2.new(1, -28, 0, 36)
+WeaponBtn.Position = UDim2.new(0, 14, 0, 48)
+WeaponBtn.BackgroundColor3 = Color3.fromRGB(48, 48, 72)
+WeaponBtn.Text = "อาวุธที่เลือก: " .. Settings.Weapon
+WeaponBtn.TextColor3 = Color3.fromRGB(255, 232, 125)
+WeaponBtn.Font = Enum.Font.GothamBold
+WeaponBtn.TextSize = 13
+WeaponBtn.Parent = MainFrame
+Instance.new("UICorner", WeaponBtn).CornerRadius = UDim.new(0, 8)
+
+WeaponBtn.Text = "อาวุธ: Melee (ล็อกไว้)"
+WeaponBtn.Active = false
+WeaponBtn.AutoButtonColor = false
+
+local Scroll = Instance.new("ScrollingFrame")
+Scroll.Size = UDim2.new(1, -28, 1, -104)
+Scroll.Position = UDim2.new(0, 14, 0, 92)
+Scroll.BackgroundTransparency = 1
+Scroll.ScrollBarThickness = 4
+Scroll.CanvasSize = UDim2.new(0, 0, 0, 220)
+Scroll.Parent = MainFrame
+
+local Layout = Instance.new("UIListLayout")
+Layout.Padding = UDim.new(0, 8)
+Layout.Parent = Scroll
+
+local function CreateToggle(labelText, settingKey)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, -8, 0, 44)
+    btn.BackgroundColor3 = Settings[settingKey] and Color3.fromRGB(45, 155, 98) or Color3.fromRGB(34, 34, 52)
+    btn.Text = labelText .. (Settings[settingKey] and " : เปิด" or " : ปิด")
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 13
+    btn.Parent = Scroll
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+
+    btn.MouseButton1Click:Connect(function()
+        Settings[settingKey] = not Settings[settingKey]
+        btn.Text = labelText .. (Settings[settingKey] and " : เปิด" or " : ปิด")
+        btn.BackgroundColor3 = Settings[settingKey] and Color3.fromRGB(45, 155, 98) or Color3.fromRGB(34, 34, 52)
+        if Settings[settingKey] then
+            EquipSelectedWeapon()
+        else
+            StopMoveTween()
+        end
+        SaveSettings()
+    end)
+end
+
+CreateToggle("ฟาร์มเลเวลอัตโนมัติ", "AutoFarmLevel")
+CreateToggle("ฟาร์มเกาะที่ใกล้ที่สุด", "AutoNearestIsland")
+CreateToggle("ออโต้ตีคาตาคุริ", "AutoKatakuri")
+CreateToggle("ฟาร์มหีบอัตโนมัติ", "AutoChest")
+
+local function ApplyGuiVisibility()
+    if not Settings.GuiOpen then
+        KeyFrame.Visible = false
+        MainFrame.Visible = false
+    else
+        KeyFrame.Visible = not Unlocked
+        MainFrame.Visible = Unlocked
+    end
+end
+
+SubmitBtn.MouseButton1Click:Connect(function()
+    local entered = tostring(KeyBox.Text or ""):gsub("%s+", ""):upper()
+    if entered == CORRECT_KEY then
+        Unlocked = true
+        Settings.GuiOpen = true
+        SaveSettings()
+        ApplyGuiVisibility()
+        EquipSelectedWeapon()
+        Notify("Randy Hub v8", "ปลดล็อกสำเร็จ พร้อมใช้งาน")
+    else
+        KeyStatus.Text = "คีย์ไม่ถูกต้อง (ต้องเป็น AUDJ639)"
+        KeyStatus.TextColor3 = Color3.fromRGB(255, 105, 105)
+    end
+end)
+
+KeyClose.MouseButton1Click:Connect(function()
+    Settings.GuiOpen = false
+    ApplyGuiVisibility()
+end)
+
+MainClose.MouseButton1Click:Connect(function()
+    Settings.GuiOpen = false
+    ApplyGuiVisibility()
+end)
+
+ToggleBtn.MouseButton1Click:Connect(function()
+    Settings.GuiOpen = not Settings.GuiOpen
+    ApplyGuiVisibility()
+end)
+
+ApplyGuiVisibility()
